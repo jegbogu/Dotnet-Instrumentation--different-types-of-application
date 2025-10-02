@@ -1,0 +1,393 @@
+Runbook: Instrumenting a .NET Framework SOAP (ASMX) app with Minimal SQL Telemetry
+
+This guide works for any classic ASP.NET (.NET Framework 4.8) SOAP site hosted on IIS.
+It writes one span per request to dbo.otel_spans and two metrics per request to dbo.otel_metric_points—no external OpenTelemetry agent required.
+
+1) What you deploy
+
+Add (or keep) these files in your site:
+
+<site-root>\
+  web.config
+  global.asax
+  App_Code\
+    AuthService.cs                (your service code)
+    MinimalRequestTelemetry.cs    (the IHttpModule we provided)
+    [any helpers].cs              (HashHelper/JwtHelper/ErrorCollector, etc)
+  App_Data\
+    initialCredentials.json       (created if missing; your app may write here)
+
+
+If you already have the working MinimalRequestTelemetry.cs and global.asax from earlier, you can reuse them unchanged; the module is app-agnostic.
+
+2) Server prerequisites
+
+OS: Windows Server 2019/2022 (or Windows 10/11 for dev)
+
+.NET Framework Runtime: 4.8
+
+IIS (Integrated pipeline) with features:
+
+Web Server → Application Development:
+
+ASP.NET 4.8
+
+.NET Extensibility 4.8
+
+ISAPI Extensions, ISAPI Filters
+
+SQL Server: 2019/2022 (or Express)
+
+Quick enable (run as admin):
+
+dism /online /enable-feature /featurename:IIS-ASPNET45 /all
+dism /online /enable-feature /featurename:IIS-ISAPIExtensions /all
+dism /online /enable-feature /featurename:IIS-ISAPIFilter /all
+dism /online /enable-feature /featurename:IIS-NetFxExtensibility45 /all
+
+3) IIS application & permissions
+
+Create an App Pool, e.g. EdgeSoapAuthServicePool
+
+.NET CLR: v4.0
+
+Pipeline: Integrated
+
+Identity: ApplicationPoolIdentity (or a domain account if SQL uses Windows Auth)
+
+Create/point the Application to your site folder. Assign the pool above.
+
+Ensure the app pool identity can write to:
+
+C:\Windows\Microsoft.NET\Framework64\v4.0.30319\Temporary ASP.NET Files
+
+C:\Windows\Microsoft.NET\Framework\v4.0.30319\Temporary ASP.NET Files
+
+<site-root>\App_Data
+
+(Optional) A custom compilation temp folder if you set tempDirectory in web.config
+
+PowerShell (adjust names/paths as needed):
+
+$pool = "IIS AppPool\EdgeSoapAuthServicePool"
+$fw64 = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319\Temporary ASP.NET Files'
+$fw32 = Join-Path $env:windir 'Microsoft.NET\Framework\v4.0.30319\Temporary ASP.NET Files'
+$appData = 'C:\inetpub\wwwroot\YourSoapApp\App_Data'
+
+New-Item -ItemType Directory -Force -Path $fw64,$fw32,$appData | Out-Null
+icacls $fw64 $fw32 $appData /grant "$pool:(OI)(CI)(M)" /T
+iisreset
+
+4) Database schema (run once per DB)
+-- Users (sample from your app; adjust to your needs)
+IF OBJECT_ID('dbo.edge_users','U') IS NULL
+CREATE TABLE dbo.edge_users (
+  id            INT IDENTITY PRIMARY KEY,
+  username      NVARCHAR(200) UNIQUE NOT NULL,
+  password      NVARCHAR(500) NOT NULL,
+  mobilenumber  NVARCHAR(50) NULL,
+  email         NVARCHAR(200) UNIQUE NOT NULL,
+  datecreated   DATETIME2 NOT NULL,
+  profilestatus INT NOT NULL,
+  requestid     NVARCHAR(50) NOT NULL,
+  lastlogin     DATETIME2 NULL,
+  lastloginIP   NVARCHAR(100) NULL,
+  tokenstatus   NVARCHAR(50) NULL,
+  tokencode     NVARCHAR(100) NULL,
+  isLoggedIn    NVARCHAR(10) NOT NULL,
+  CreatedAt     DATETIME2 NULL,
+  ExpiredAt     DATETIME2 NULL,
+  Salt          NVARCHAR(100) NULL
+);
+
+-- Spans written by MinimalRequestTelemetry
+IF OBJECT_ID('dbo.otel_spans','U') IS NULL
+CREATE TABLE dbo.otel_spans (
+  trace_id         CHAR(32)      NOT NULL,
+  span_id          CHAR(16)      NOT NULL,
+  parent_span_id   CHAR(16)      NULL,
+  error_message    NVARCHAR(MAX) NULL,
+  duration         NVARCHAR(50)  NULL, -- stored as text by design
+  name             NVARCHAR(300) NOT NULL,
+  kind             NVARCHAR(20)  NOT NULL,
+  start_time_utc   DATETIME2     NOT NULL,
+  end_time_utc     DATETIME2     NOT NULL,
+  status_code      INT           NULL,
+  status           NVARCHAR(20)  NULL,
+  otel_status_code INT           NULL,
+  status_message   NVARCHAR(200) NULL,
+  ip_address       NVARCHAR(100) NULL,
+  hostname         NVARCHAR(200) NULL,
+  service_name     NVARCHAR(200) NULL,
+  attributes_json  NVARCHAR(MAX) NULL,
+  resource_json    NVARCHAR(MAX) NULL,
+  events_count     INT           NOT NULL DEFAULT 0,
+  links_count      INT           NOT NULL DEFAULT 0
+);
+
+-- Metrics written by MinimalRequestTelemetry
+IF OBJECT_ID('dbo.otel_metric_points','U') IS NULL
+CREATE TABLE dbo.otel_metric_points (
+  time_utc          DATETIME2     NOT NULL,
+  instrument_name   NVARCHAR(200) NOT NULL,
+  instrument_type   NVARCHAR(50)  NOT NULL, -- gauge|counter|histogram
+  unit              NVARCHAR(50)  NULL,
+  value_double      FLOAT         NULL,
+  value_long        BIGINT        NULL,
+  hist_count        BIGINT        NULL,
+  hist_sum          FLOAT         NULL,
+  hist_buckets_json NVARCHAR(MAX) NULL,
+  attributes_json   NVARCHAR(MAX) NULL,
+  resource_json     NVARCHAR(MAX) NULL,
+  hostname          NVARCHAR(200) NULL,
+  ip_address        NVARCHAR(100) NULL
+);
+
+
+DB principal (least privilege for the app):
+
+CREATE LOGIN edgeapp WITH PASSWORD='StrongP@ssw0rd!';
+CREATE USER edgeapp FOR LOGIN edgeapp;
+EXEC sp_addrolemember N'db_datareader', N'edgeapp';
+EXEC sp_addrolemember N'db_datawriter', N'edgeapp';
+
+5) Configure web.config (generic template)
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+  <appSettings>
+    <!-- App-specific -->
+    <add key="CredentialsFile" value="~/App_Data/initialCredentials.json" />
+    <add key="SecretKey" value="ReplaceWithASecretKey_ChangeIt" />
+
+    <!-- Telemetry identity -->
+    <add key="Telemetry:ServiceName" value="YourSoapService"/>
+    <add key="Telemetry:ServiceVersion" value="1.0.0"/>
+
+    <!-- Optional: override DB just for telemetry; if omitted, EDGE_DB is used -->
+    <!-- <add key="Telemetry:SqlServer:ConnectionString" value="Server=...;Database=...;User Id=...;Password=...;TrustServerCertificate=True;" /> -->
+  </appSettings>
+
+  <connectionStrings>
+    <add name="EDGE_DB"
+         connectionString="Server=localhost;Database=EDGE_DB;User Id=edgeapp;Password=StrongP@ssw0rd!;TrustServerCertificate=True;"
+         providerName="System.Data.SqlClient" />
+  </connectionStrings>
+
+  <system.web>
+    <compilation debug="true" targetFramework="4.8" />
+    <httpRuntime targetFramework="4.8" maxRequestLength="1048576" />
+    <webServices>
+      <protocols>
+        <add name="HttpSoap" />
+        <add name="HttpPost" />
+        <add name="HttpGet" />
+      </protocols>
+    </webServices>
+  </system.web>
+
+  <system.webServer>
+    <!-- If you prefer module registration via config (instead of global.asax), enable this: -->
+    <!--
+    <modules>
+      <add name="MinimalRequestTelemetry" type="MinimalRequestTelemetry"/>
+    </modules>
+    -->
+    <directoryBrowse enabled="false" />
+  </system.webServer>
+
+  <!-- If you set a custom compilation temp, ensure the folder exists and is writable by the app pool -->
+  <!--
+  <system.web>
+    <compilation debug="true" targetFramework="4.8" tempDirectory="C:\inetpub\temp\YourSoapTemp" />
+  </system.web>
+  -->
+</configuration>
+
+6) Wire-up via global.asax (preferred, keeps config minimal)
+
+If you’re not registering the module in web.config/modules, add this once:
+
+<%@ Application Language="C#" %>
+<script runat="server">
+using System;
+using System.Web;
+
+void Application_Start(object sender, EventArgs e)
+{
+    // Nothing required here for MinimalRequestTelemetry if you register in web.config.
+    // If you prefer dynamic registration, you could do it here via PreApplicationStart, but not necessary.
+}
+</script>
+
+
+Either register the module in <system.webServer><modules> or compile it in App_Code so IIS finds and runs it automatically as part of the site. (Your current working setup with our module in App_Code is fine without extra config.)
+
+7) Deploy (repeatable steps)
+
+Backup current site folder (zip it).
+
+Copy new files over the site root (xcopy/robocopy/zip extract).
+
+Ensure App_Data exists and is writable by the app pool.
+
+Recycle the site or run iisreset.
+
+8) Validation
+
+Browse to: http://<host>/<app>/AuthService.asmx
+
+Invoke any method (e.g., TestBackend, Register, Login).
+
+Check DB:
+
+Spans
+
+SELECT TOP 10 *
+FROM dbo.otel_spans
+ORDER BY end_time_utc DESC;
+
+
+Metrics
+
+SELECT TOP 10 *
+FROM dbo.otel_metric_points
+ORDER BY time_utc DESC;
+
+
+Expected per request:
+
+1 span row with fields like name='POST /.../AuthService.asmx/Register', status_code, attributes_json, resource_json, ip_address = 127.0.0.1 locally (or client IP if X-Forwarded-For is present).
+
+2 metric rows:
+
+instrument_name='http.server.requests' (counter; value_long=1)
+
+instrument_name='http.server.duration_ms' (gauge; value_double=<ms>)
+
+9) Operations & troubleshooting
+
+No data appears
+
+Open DevTools → Network → check the response headers for X-Req-Db-Error on any request; the module sets this with a short error message if DB writes fail.
+
+Verify connection string credentials and that the account has db_datawriter/db_datareader.
+
+Verify app pool has Modify permission on the Temporary ASP.NET Files folders and your App_Data.
+
+If you set a custom tempDirectory, confirm it exists and is writable.
+
+IP shows ::1
+
+Our module normalizes ::1 → 127.0.0.1.
+
+If behind a proxy, add/allow X-Forwarded-For and the module will use the first IPv4 from that header.
+
+parent_span_id is NULL
+
+That’s expected in this minimal approach (we log a single server span per request). If you want child spans, you can add custom timing blocks in MinimalRequestTelemetry.cs (or your service methods) and write more rows referencing the current span id as parent_span_id.
+
+Periodic metrics
+
+By default, metrics are written per request, not per minute. If you want a heartbeat, add a System.Timers.Timer in Application_Start and write a service.heartbeat row every 60s.
+
+10) Security & hardening
+
+Use HTTPS bindings; redirect HTTP → HTTPS.
+
+Keep secrets (SecretKey, DB password) out of source control; consider environment-specific transforms or machine-level config overrides.
+
+Scope SQL permissions to the minimum needed.
+
+Add WAF/reverse proxy headers if you need accurate client IP and are terminating TLS upstream.
+
+11) Rollback
+
+Fast rollback: Stop site → restore the zipped backup of the site folder → start site.
+
+Disable telemetry only:
+
+Either comment out the <modules><add name="MinimalRequestTelemetry" .../> in web.config (if you registered it there), or temporarily rename App_Code\MinimalRequestTelemetry.cs → .bak and recycle the site.
+
+The telemetry writes are append-only; no destructive schema changes. Rollback is file-level.
+
+12) Versions to standardize on
+
+.NET Framework: 4.8
+
+IIS: 10 (Integrated pipeline)
+
+SQL Server: 2019/2022 (Express OK)
+
+Language: C# compatible with CodeDom in .NET Fx (avoid C# 8+ features)
+
+13) Optional: heartbeat example (copy/paste)
+
+global.asax (add a timer):
+
+<%@ Application Language="C#" %>
+<script runat="server">
+using System;
+using System.Timers;
+
+static Timer _hb;
+
+void Application_Start(object sender, EventArgs e)
+{
+    _hb = new Timer(60000);
+    _hb.Elapsed += (s, a) => MinimalRequestTelemetry_Hb.Emit(); // helper below
+    _hb.AutoReset = true;
+    _hb.Start();
+}
+</script>
+
+
+App_Code/MinimalRequestTelemetry_Hb.cs:
+
+using System;
+using System.Configuration;
+using System.Data.SqlClient;
+
+public static class MinimalRequestTelemetry_Hb
+{
+    static readonly string _cs =
+        ConfigurationManager.AppSettings["Telemetry:SqlServer:ConnectionString"]
+        ?? ConfigurationManager.ConnectionStrings["EDGE_DB"]?.ConnectionString;
+
+    public static void Emit()
+    {
+        try
+        {
+            using (var conn = new SqlConnection(_cs))
+            using (var cmd = conn.CreateCommand())
+            {
+                conn.Open();
+                cmd.CommandText = @"
+INSERT INTO dbo.otel_metric_points
+(time_utc, instrument_name, instrument_type, unit,
+ value_double, value_long, hist_count, hist_sum, hist_buckets_json,
+ attributes_json, resource_json, hostname, ip_address)
+VALUES
+(@t, @n, 'gauge', '1',
+ @vd, NULL, NULL, NULL, NULL,
+ NULL, NULL, @hn, @ip);";
+                cmd.Parameters.AddWithValue("@t", DateTime.UtcNow);
+                cmd.Parameters.AddWithValue("@n", "service.heartbeat");
+                cmd.Parameters.AddWithValue("@vd", 1.0);
+                cmd.Parameters.AddWithValue("@hn", Environment.MachineName);
+                cmd.Parameters.AddWithValue("@ip", "127.0.0.1");
+                cmd.ExecuteNonQuery();
+            }
+        }
+        catch { /* swallow for heartbeat */ }
+    }
+}
+
+14) What you can customize safely
+
+Service identity (affects resource_json):
+
+Telemetry:ServiceName, Telemetry:ServiceVersion
+
+Attributes collected per request in MinimalRequestTelemetry.cs (add/remove keys in the attrs dictionary)
+
+Metric names/units (e.g., add DB-specific counters) provided you keep the column mappings consistent.

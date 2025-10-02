@@ -1,0 +1,11 @@
+﻿2025-09-21T18:09:35.1778932Z [End] Cannot insert the value NULL into column 'otel_status_code', table 'EDGE_DB.dbo.otel_spans'; column does not allow nulls. INSERT fails.
+The statement has been terminated.
+[2025-09-25T20:51:08.0918777Z] REGISTER start email='jegbogu@gmail.com' user='jegbogu'
+[2025-09-25T20:51:08.0996553Z] REGISTER generated password
+[2025-09-25T20:51:08.1209038Z] REGISTER wrote credentials file
+[2025-09-25T20:51:08.1221215Z] REGISTER opening DB
+[2025-09-25T20:51:08.1227196Z] REGISTER DB open OK
+[2025-09-25T20:51:08.1384627Z] REGISTER existence count=0
+[2025-09-25T20:51:08.1422823Z] REGISTER profilestatus=9
+[2025-09-25T20:51:08.1494687Z] REGISTER SqlException: Invalid column name 'Salt'.
+[2025-09-25T20:51:08.1744013Z] FAIL 500 User creation failed (SQL): Invalid column name 'Salt'.
